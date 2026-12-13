@@ -1,0 +1,711 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>息</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{width:100%;height:100%;overflow:hidden;background:#070B12;touch-action:none;
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    -webkit-user-select:none;user-select:none}
+  #c{display:block;width:100%;height:100%}
+  #hint{position:fixed;left:0;right:0;bottom:14%;text-align:center;color:#B9CBD8;
+    font-size:15px;font-weight:300;letter-spacing:0.14em;opacity:0;
+    transition:opacity .9s ease;pointer-events:none}
+  #hint.on{opacity:.72}
+  #panel{position:fixed;right:12px;bottom:12px;width:236px;padding:14px 16px 16px;
+    background:rgba(16,24,36,.93);border:1px solid rgba(140,180,210,.14);
+    border-radius:14px;color:#9FB4C6;font-size:11.5px;display:none;z-index:10}
+  #panel.show{display:block}
+  .row{display:flex;align-items:center;justify-content:space-between;margin:9px 0}
+  .row span{color:#7E93A6}
+  .row b{color:#C8D8E4;font-weight:400;font-variant-numeric:tabular-nums}
+  input[type=range]{width:100%;height:16px;-webkit-appearance:none;background:transparent;margin-top:2px}
+  input[type=range]::-webkit-slider-runnable-track{height:1px;background:rgba(150,180,205,.3)}
+  input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:11px;height:11px;margin-top:-5px;
+    border-radius:50%;background:#8FB2C8}
+  #panel .tip{margin-top:12px;color:#5D7284;font-size:10.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint"></div>
+<div id="panel">
+  <div class="row"><span>吸气时长</span><b id="v1">1.00×</b></div>
+  <input id="s1" type="range" min="0.6" max="1.6" step="0.05" value="1">
+  <div class="row"><span>破开亮度</span><b id="v2">1.00×</b></div>
+  <input id="s2" type="range" min="0.5" max="1.8" step="0.05" value="1">
+  <div class="row"><span>颤动强度</span><b id="v3">1.00×</b></div>
+  <input id="s3" type="range" min="0" max="2" step="0.05" value="1">
+  <div class="row"><span>光散速度</span><b id="v4">1.00×</b></div>
+  <input id="s4" type="range" min="0.5" max="1.8" step="0.05" value="1">
+  <div class="tip">改完立即生效。右上角长按半秒收起。</div>
+</div>
+<script>
+"use strict";
+
+var cvs = document.getElementById("c");
+var ctx = cvs.getContext("2d", { alpha: false });
+var hintEl = document.getElementById("hint");
+var W = 0, H = 0, DPR = 1, CX = 0, CY = 0, S = 0;
+
+function resize(){
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cvs.width = Math.floor(W * DPR); cvs.height = Math.floor(H * DPR);
+  cvs.style.width = W + "px"; cvs.style.height = H + "px";
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  CX = W / 2; CY = H * 0.47; S = Math.min(W, H);
+}
+resize();
+window.addEventListener("resize", resize);
+
+var CFG = { speed: 1, glow: 1, boil: 1, fly: 1 };
+
+var STAGES = [
+  { r0: 0.120, r1: 0.190, g0: 0.00, g1: 0.12, tn: 0, lit: 3 },
+  { r0: 0.178, r1: 0.256, g0: 0.10, g1: 0.42, tn: 1, lit: 9 },
+  { r0: 0.242, r1: 0.328, g0: 0.36, g1: 0.68, tn: 2, lit: 13 },
+  { r0: 0.312, r1: 0.406, g0: 0.62, g1: 1.00, tn: 3, lit: 16 }
+];
+var INHALE = [5000, 4500, 4000, 3800];
+var EXHALE_CUE = 2500;
+var BREAK_MS = 600;
+var LONG_MS = 8000;
+var SETTLE_MS = 2000;
+var N_STAGE = 4;
+
+var TONE = [
+  { h: 205, s: 20, l: 56 },
+  { h: 184, s: 42, l: 52 },
+  { h: 162, s: 36, l: 54 },
+  { h: 38,  s: 58, l: 58 }
+];
+
+var state = "ready";
+var idx = 0;
+var t = 0;
+var bright = 0, brightTarget = 0;
+var burnPhase = 0;
+
+var lights = [];
+var cracks = [];
+var sparks = [];
+var shards = [];
+var leakAng = 0;
+var tickAcc = 0, tickGap = 900;
+
+function seedRand(s){ var x = Math.sin(s * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); }
+
+function buildLights(){
+  lights = [];
+  for (var i = 0; i < 18; i++){
+    var a = seedRand(i * 3.7) * Math.PI * 2;
+    var d = 0.14 + seedRand(i * 5.1) * 0.64;
+    lights.push({
+      ax: Math.cos(a) * d, ay: Math.sin(a) * d,
+      sp: 0.12 + seedRand(i * 7.3) * 0.32,
+      r: 0.045 + seedRand(i * 13.1) * 0.085,
+      warm: seedRand(i * 17.7)
+    });
+  }
+}
+buildLights();
+leakAng = seedRand(4.4) * Math.PI * 2 - Math.PI * 0.5;
+
+function buildCracks(n, fromLeak){
+  cracks = [];
+  for (var i = 0; i < n; i++){
+    var ang = (i === 0 && fromLeak) ? leakAng : seedRand(i * 23.3 + 9) * Math.PI * 2;
+    cracks.push({ a: ang, sd: seedRand(i * 29.7) * 100 });
+  }
+}
+
+var AC = null, master = null, drone = null, droneG = null, over = null, overG = null, revIn = null;
+
+function makeIR(sec, decay){
+  var n = Math.floor(AC.sampleRate * sec);
+  var b = AC.createBuffer(2, n, AC.sampleRate);
+  for (var ch = 0; ch < 2; ch++){
+    var d = b.getChannelData(ch);
+    for (var i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / n, decay);
+  }
+  return b;
+}
+
+function initAudio(){
+  if (AC) return;
+  var Ctor = window.AudioContext || window.webkitAudioContext;
+  if (!Ctor) return;
+  AC = new Ctor();
+  master = AC.createGain(); master.gain.value = 0.85; master.connect(AC.destination);
+  var conv = AC.createConvolver(); conv.buffer = makeIR(2.8, 2.1);
+  revIn = AC.createGain(); revIn.gain.value = 0.7;
+  revIn.connect(conv); conv.connect(master);
+  drone = AC.createOscillator(); drone.type = "sine"; drone.frequency.value = 55;
+  droneG = AC.createGain(); droneG.gain.value = 0;
+  drone.connect(droneG); droneG.connect(master); droneG.connect(revIn); drone.start();
+  over = AC.createOscillator(); over.type = "sine"; over.frequency.value = 165;
+  overG = AC.createGain(); overG.gain.value = 0;
+  over.connect(overG); overG.connect(master); over.start();
+}
+
+function setDrone(level, base, ratio){
+  if (!AC) return;
+  var now = AC.currentTime;
+  droneG.gain.setTargetAtTime(Math.max(0, level) * 0.11, now, 0.18);
+  overG.gain.setTargetAtTime(Math.max(0, level) * 0.055 * ratio, now, 0.18);
+  drone.frequency.setTargetAtTime(base, now, 0.6);
+  over.frequency.setTargetAtTime(base * 3.02, now, 0.6);
+}
+
+function sfxBreak(){
+  if (!AC) return;
+  var t0 = AC.currentTime;
+  var n = Math.floor(AC.sampleRate * 0.3);
+  var buf = AC.createBuffer(1, n, AC.sampleRate);
+  var d = buf.getChannelData(0);
+  for (var i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / n, 3.2);
+  var src = AC.createBufferSource(); src.buffer = buf;
+  var bp = AC.createBiquadFilter(); bp.type = "bandpass"; bp.frequency.value = 3400; bp.Q.value = 1.1;
+  var g = AC.createGain();
+  g.gain.setValueAtTime(0.3, t0);
+  g.gain.exponentialRampToValueAtTime(0.0006, t0 + 0.24);
+  src.connect(bp); bp.connect(g); g.connect(master); g.connect(revIn);
+  src.start(t0); src.stop(t0 + 0.35);
+
+  var o = AC.createOscillator(); o.type = "sine";
+  o.frequency.setValueAtTime(130, t0);
+  o.frequency.exponentialRampToValueAtTime(42, t0 + 0.4);
+  var og = AC.createGain();
+  og.gain.setValueAtTime(0.24, t0);
+  og.gain.exponentialRampToValueAtTime(0.0008, t0 + 0.55);
+  o.connect(og); og.connect(master); og.connect(revIn);
+  o.start(t0); o.stop(t0 + 0.6);
+}
+
+function sfxTick(strength){
+  if (!AC) return;
+  var t0 = AC.currentTime;
+  var o = AC.createOscillator(); o.type = "sine";
+  o.frequency.setValueAtTime(196, t0);
+  o.frequency.exponentialRampToValueAtTime(120, t0 + 0.1);
+  var g = AC.createGain();
+  g.gain.setValueAtTime(0, t0);
+  g.gain.linearRampToValueAtTime(0.035 * strength, t0 + 0.008);
+  g.gain.exponentialRampToValueAtTime(0.0003, t0 + 0.13);
+  var lp = AC.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 900;
+  o.connect(lp); lp.connect(g); g.connect(master); g.connect(revIn);
+  o.start(t0); o.stop(t0 + 0.16);
+}
+
+var vibTimer = null;
+function vibStart(){
+  if (!navigator.vibrate) return;
+  vibStop();
+  vibTimer = setInterval(function(){ navigator.vibrate(13); }, 70);
+}
+function vibStop(){
+  if (vibTimer) { clearInterval(vibTimer); vibTimer = null; }
+  if (navigator.vibrate) navigator.vibrate(0);
+}
+function softTap(){ if (navigator.vibrate) navigator.vibrate(24); }
+function heavyTap(){ if (navigator.vibrate) navigator.vibrate(46); }
+
+var HINT_READY = ["按住屏幕，慢慢吸", "再按住，吸第二口", "第三口，让它更薄", "最后一口气，按住"];
+var HINT_HOLD  = ["松开手指，呼——", "松开，呼——", "松开，呼——", ""];
+
+function setHint(txt, on){
+  if (hintEl.textContent !== txt) hintEl.textContent = txt;
+  if (on) hintEl.classList.add("on"); else hintEl.classList.remove("on");
+}
+
+function refreshHint(){
+  if (state === "ready") setHint(HINT_READY[idx], true);
+  else if (state === "inhale"){
+    if (idx === N_STAGE - 1 && t > INHALE[idx] * 0.62) setHint("快满了", true);
+    else setHint("", false);
+  }
+  else if (state === "hold") setHint(HINT_HOLD[idx], true);
+  else if (state === "breaking") setHint("呼——", true);
+  else setHint("", false);
+}
+
+function onDown(e){
+  e.preventDefault();
+  initAudio();
+  if (AC && AC.state === "suspended") AC.resume();
+  if (state === "ready"){
+    state = "inhale"; t = 0;
+    tickAcc = 0; tickGap = idx >= 2 ? 560 : 900;
+    softTap(); vibStart();
+  }
+}
+function onUp(e){
+  if (e) e.preventDefault();
+  vibStop();
+  if (state === "hold"){ state = "exhale"; t = 0; }
+}
+cvs.addEventListener("pointerdown", onDown);
+window.addEventListener("pointerup", onUp);
+window.addEventListener("pointercancel", onUp);
+document.addEventListener("contextmenu", function(e){ e.preventDefault(); });
+
+function easeInOut(x){ return x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2; }
+function easeOut(x){ return 1 - Math.pow(1 - x, 3); }
+function lerp(a, b, u){ return a + (b - a) * u; }
+
+function step(dt){
+  burnPhase += dt;
+  if (state === "ready" || state === "inhale") brightTarget += (0 - brightTarget) * Math.min(1, dt * 0.00022);
+  bright += (brightTarget - bright) * Math.min(1, dt * 0.0016);
+
+  if (state === "inhale"){
+    t += dt * CFG.speed;
+    if (idx >= 2 && AC){
+      tickAcc += dt;
+      if (tickAcc >= tickGap){
+        tickAcc = 0;
+        sfxTick(0.45 + Math.min(1, t / INHALE[idx]) * 0.55);
+      }
+    }
+    if (t >= INHALE[idx]){
+      t = INHALE[idx];
+      if (idx === N_STAGE - 1) triggerBreak();
+      else { state = "hold"; t = 0; vibStop(); softTap(); }
+    }
+  }
+  else if (state === "exhale"){
+    t += dt * CFG.speed;
+    if (t >= EXHALE_CUE){ idx++; state = "ready"; t = 0; softTap(); }
+  }
+  else if (state === "breaking"){
+    t += dt;
+    if (t >= BREAK_MS){ state = "long"; t = 0; }
+  }
+  else if (state === "long"){
+    t += dt * CFG.speed;
+    if (t >= LONG_MS){ state = "settle"; t = 0; idx = 0; cracks = []; }
+  }
+  else if (state === "settle"){
+    t += dt;
+    if (t >= SETTLE_MS){ idx = 0; state = "ready"; t = 0; cracks = []; }
+  }
+  else t += dt;
+
+  refreshHint();
+}
+
+function triggerBreak(){
+  state = "breaking"; t = 0;
+  vibStop(); heavyTap(); sfxBreak(); setDrone(0, 55, 0);
+
+  var R = S * STAGES[3].r1;
+  sparks = []; shards = [];
+  for (var i = 0; i < 78; i++){
+    var a = -Math.PI / 2 + (Math.random() - 0.5) * Math.PI * 1.7;
+    var sp = (0.6 + Math.random() * 3.4) * CFG.fly;
+    var warm = Math.random() < 0.16;
+    sparks.push({
+      x: CX + (Math.random() - 0.5) * R * 0.5,
+      y: CY + (Math.random() - 0.5) * R * 0.5,
+      vx: Math.cos(a) * sp * 0.72, vy: Math.sin(a) * sp,
+      r: 0.8 + Math.random() * 2.4, life: 1,
+      decay: 0.0016 + Math.random() * 0.0022,
+      hue: warm ? 34 + Math.random() * 16 : 168 + Math.random() * 116,
+      sat: warm ? 62 : 44 + Math.random() * 26
+    });
+  }
+  for (var j = 0; j < 18; j++){
+    var b = Math.random() * Math.PI * 2;
+    shards.push({
+      x: CX + Math.cos(b) * R * (0.4 + Math.random() * 0.55),
+      y: CY + Math.sin(b) * R * (0.4 + Math.random() * 0.55),
+      vx: (Math.random() - 0.5) * 0.5, vy: 0.25 + Math.random() * 0.9,
+      rot: Math.random() * Math.PI, vr: (Math.random() - 0.5) * 0.035,
+      w: 4 + Math.random() * 12, h: 2 + Math.random() * 5,
+      life: 1, decay: 0.00022 + Math.random() * 0.0003
+    });
+  }
+  brightTarget = Math.min(0.3, brightTarget + 0.085);
+}
+
+function curStage(){
+  if (idx >= N_STAGE) idx = N_STAGE - 1;
+  return STAGES[idx];
+}
+
+function currentRadius(){
+  var st = curStage();
+  if (state === "ready")  return st.r0;
+  if (state === "inhale") return lerp(st.r0, st.r1, easeInOut(Math.min(1, t / INHALE[idx])));
+  if (state === "hold")   return st.r1;
+  if (state === "exhale"){
+    var nx = (idx + 1 < N_STAGE) ? STAGES[idx + 1].r0 : st.r1 * 0.96;
+    return lerp(st.r1, nx, Math.min(1, t / EXHALE_CUE) * 0.88);
+  }
+  if (state === "breaking") return STAGES[3].r1 * (1 - Math.min(1, t / 110));
+  if (state === "settle") return STAGES[0].r0 * easeOut(Math.min(1, t / SETTLE_MS));
+  return 0;
+}
+
+function currentGlow(){
+  var st = curStage();
+  if (state === "inhale") return lerp(st.g0, st.g1, easeInOut(Math.min(1, t / INHALE[idx]))) * CFG.glow;
+  if (state === "hold")   return st.g1 * CFG.glow;
+  if (state === "exhale"){
+    var nx = (idx + 1 < N_STAGE) ? STAGES[idx + 1].g0 : st.g1 * 0.7;
+    return lerp(st.g1, nx, Math.min(1, t / EXHALE_CUE)) * CFG.glow;
+  }
+  if (state === "ready") return st.g0 * CFG.glow;
+  return 0;
+}
+
+function currentTone(){
+  if (state === "settle"){
+    var w = Math.min(1, t / SETTLE_MS);
+    return { h: lerp(TONE[3].h, TONE[0].h, w), s: lerp(TONE[3].s, TONE[0].s, w), l: 54 };
+  }
+  var t0 = TONE[curStage().tn];
+  if (state === "ready") return { h: t0.h, s: t0.s * 0.75, l: 54 };
+  var u = state === "inhale" ? Math.min(1, t / INHALE[idx]) : (state === "hold" ? 1 : 0.5);
+  var t1 = TONE[Math.min(N_STAGE - 1, curStage().tn + 1)];
+  return { h: lerp(t0.h, t1.h, u * 0.55), s: lerp(t0.s, t1.s, u * 0.55), l: lerp(t0.l, t1.l, u * 0.55) };
+}
+
+function hsla(h, s, l, a){
+  return "hsla(" + h.toFixed(1) + "," + s.toFixed(1) + "%," + l.toFixed(1) + "%," + a + ")";
+}
+
+function drawScene(){
+  ctx.fillStyle = "#070B12";
+  ctx.fillRect(0, 0, W, H);
+  if (bright > 0.002){
+    var g = ctx.createRadialGradient(CX, CY, 0, CX, CY, Math.max(W, H) * 0.82);
+    g.addColorStop(0, "rgba(96,138,178," + (bright * 0.9).toFixed(3) + ")");
+    g.addColorStop(0.55, "rgba(70,108,146," + (bright * 0.4).toFixed(3) + ")");
+    g.addColorStop(1, "rgba(60,95,130,0)");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+  }
+  drawSparks();
+  drawShards();
+  var k = currentRadius();
+  if (k > 0.001) drawBall(k);
+}
+
+function drawBall(k){
+  var R = S * k;
+  var glow = currentGlow();
+  var tone = currentTone();
+  var p = (state === "inhale") ? Math.min(1, t / INHALE[idx]) : (state === "hold" ? 1 : 0);
+  var bit = idx;
+  var thin = bit >= 2 ? (bit === 2 ? (0.5 + p * 0.5) : 1) : 0;
+  var leakOn = bit >= 2 && state !== "breaking" && state !== "settle" && R > 4;
+
+  if (glow > 0.02){
+    var rad = R * (1.7 + glow * 0.5);
+    var bg = ctx.createRadialGradient(CX, CY, R * 0.5, CX, CY, rad);
+    bg.addColorStop(0, hsla(tone.h, tone.s + 14, tone.l + 8, 0.10 + glow * 0.16));
+    bg.addColorStop(1, hsla(tone.h, tone.s, tone.l, 0));
+    ctx.fillStyle = bg;
+    ctx.beginPath(); ctx.arc(CX, CY, rad, 0, Math.PI * 2); ctx.fill();
+  }
+
+  if (glow > 0.05 && thin > 0.1){
+    var mist = ctx.createRadialGradient(CX, CY, R * 0.05, CX, CY, R * 0.95);
+    var ma = (0.05 + glow * 0.16) * thin;
+    mist.addColorStop(0, hsla(tone.h, tone.s + 18, 78, Math.min(1, ma * 1.5)));
+    mist.addColorStop(0.6, hsla(tone.h, tone.s + 10, 66, Math.min(1, ma * 0.8)));
+    mist.addColorStop(1, hsla(tone.h, tone.s, 60, 0));
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    ctx.fillStyle = mist;
+    ctx.beginPath(); ctx.arc(CX, CY, R * 0.95, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+
+  if (glow > 0.05){
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    var n = Math.min(lights.length, Math.floor(1 + glow * 16));
+    for (var i = 0; i < n; i++){
+      var L = lights[i];
+      var ph = burnPhase * 0.00045 * L.sp;
+      var lx = CX + (L.ax * Math.cos(ph) - L.ay * Math.sin(ph * 1.3)) * R * 0.82;
+      var ly = CY + (L.ay * Math.cos(ph * 0.8) + L.ax * Math.sin(ph)) * R * 0.82;
+      var hr = L.warm < 0.22 ? 38 : tone.h - 8;
+      var rr = R * L.r * (1 + glow * 0.7);
+
+      var lg = ctx.createRadialGradient(lx, ly, 0, lx, ly, rr * 3.2);
+      lg.addColorStop(0, hsla(hr, 72, 82, 0.5 * glow));
+      lg.addColorStop(0.4, hsla(hr, 66, 66, 0.2 * glow));
+      lg.addColorStop(1, hsla(hr, 60, 60, 0));
+      ctx.fillStyle = lg;
+      ctx.beginPath(); ctx.arc(lx, ly, rr * 3.2, 0, Math.PI * 2); ctx.fill();
+
+      var dx = lx - CX, dy = ly - CY;
+      var dl = Math.sqrt(dx * dx + dy * dy) || 1;
+      var ex = CX + dx / dl * R * 1.02, ey = CY + dy / dl * R * 1.02;
+      var lg2 = ctx.createLinearGradient(lx, ly, ex, ey);
+      lg2.addColorStop(0, hsla(hr, 70, 84, 0.26 * glow));
+      lg2.addColorStop(1, hsla(hr, 70, 88, 0.05 * glow));
+      ctx.strokeStyle = lg2;
+      ctx.lineWidth = Math.max(0.6, R * 0.006);
+      ctx.beginPath(); ctx.moveTo(lx, ly); ctx.lineTo(ex, ey); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  var N = 96;
+  var pts = new Array(N);
+  var boilAmp = 0;
+  if (bit === 3) boilAmp = Math.max(0, (p - 0.78) / 0.22) * 0.030 * CFG.boil;
+  var bulges = [];
+  if (bit === 3 && p > 0.36){
+    var nb = 2 + Math.floor((p - 0.36) * 6);
+    for (var b = 0; b < nb; b++){
+      bulges.push({
+        a: seedRand(b * 41.3 + 3) * Math.PI * 2,
+        amp: (0.040 + seedRand(b * 17.7) * 0.055) * ((p - 0.36) / 0.64)
+      });
+    }
+  }
+  var ell = bit >= 2 ? (bit === 2 ? 0.014 + p * 0.012 : 0.030) : 0;
+
+  for (var q = 0; q < N; q++){
+    var ang = q / N * Math.PI * 2;
+    var rr2 = R;
+    if (boilAmp > 0){
+      rr2 += R * boilAmp * (Math.sin(ang * 9 + burnPhase * 0.024) * 0.6
+           + Math.sin(ang * 15 - burnPhase * 0.017) * 0.4
+           + Math.sin(ang * 23 + burnPhase * 0.031) * 0.25);
+    }
+    for (var bi = 0; bi < bulges.length; bi++){
+      var da = ang - bulges[bi].a;
+      while (da > Math.PI) da -= Math.PI * 2;
+      while (da < -Math.PI) da += Math.PI * 2;
+      rr2 += R * bulges[bi].amp * Math.exp(-(da * da) / 0.26);
+    }
+    var sx = 1 - ell * 0.55, sy = 1 + ell * 0.55;
+    pts[q] = [CX + Math.cos(ang) * rr2 * sx, CY + Math.sin(ang) * rr2 * sy];
+  }
+
+  function tracePath(){
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (var i2 = 1; i2 < N; i2++) ctx.lineTo(pts[i2][0], pts[i2][1]);
+    ctx.closePath();
+  }
+
+  var fill = ctx.createRadialGradient(CX - R * 0.32, CY - R * 0.36, R * 0.06, CX, CY, R * 1.04);
+  var boost = 0.06 + glow * 0.14 + thin * 0.10;
+  fill.addColorStop(0, hsla(tone.h, tone.s, tone.l, Math.min(1, 0.10 + boost * 0.45 - thin * 0.04)));
+  fill.addColorStop(0.62, hsla(tone.h, tone.s, tone.l, Math.min(1, 0.05 + boost * 0.28)));
+  fill.addColorStop(0.93, hsla(tone.h, tone.s + 8, tone.l + 6 + thin * 8, Math.min(1, 0.16 + boost)));
+  fill.addColorStop(1, hsla(tone.h, tone.s + 14, tone.l + 14 + thin * 12, Math.min(1, 0.34 + boost)));
+  tracePath();
+  ctx.fillStyle = fill;
+  ctx.fill();
+
+  tracePath();
+  ctx.strokeStyle = hsla(tone.h, tone.s + 16, tone.l + 26, Math.max(0, 0.30 + glow * 0.34 - thin * 0.10));
+  ctx.lineWidth = 1.25 - thin * 0.55;
+  ctx.stroke();
+
+  if (thin > 0.35){
+    ctx.save();
+    tracePath();
+    ctx.strokeStyle = hsla(tone.h, tone.s + 20, tone.l + 30, (thin - 0.35) * 0.55);
+    ctx.lineWidth = 0.5;
+    ctx.setLineDash([3, 5]);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  if (leakOn){
+    var la = leakAng;
+    var lx2 = CX + Math.cos(la) * R * 0.99;
+    var ly2 = CY + Math.sin(la) * R * 0.99;
+    var lInt = (bit === 2 ? 0.35 + p * 0.65 : 1);
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    var lg3 = ctx.createRadialGradient(lx2, ly2, 0, lx2, ly2, R * 0.14);
+    lg3.addColorStop(0, hsla(46, 80, 90, 0.75 * lInt));
+    lg3.addColorStop(1, hsla(46, 80, 90, 0));
+    ctx.fillStyle = lg3;
+    ctx.beginPath(); ctx.arc(lx2, ly2, R * 0.14, 0, Math.PI * 2); ctx.fill();
+
+    var strands = bit === 2 ? 2 : 3;
+    for (var s2 = 0; s2 < strands; s2++){
+      var wob = Math.sin(burnPhase * 0.004 + s2) * 0.12;
+      var sAng = la + wob + (s2 - 1) * 0.09;
+      var len = R * (0.10 + 0.05 * s2) * lInt;
+      var ex2 = lx2 + Math.cos(sAng) * len;
+      var ey2 = ly2 + Math.sin(sAng) * len;
+      ctx.strokeStyle = hsla(46, 78, 90, 0.5 * lInt);
+      ctx.lineWidth = 0.7;
+      ctx.beginPath(); ctx.moveTo(lx2, ly2); ctx.lineTo(ex2, ey2); ctx.stroke();
+      ctx.fillStyle = hsla(46, 78, 92, 0.35 * lInt);
+      ctx.beginPath(); ctx.arc(ex2, ey2, 1.1, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  if (bit === 3 && p > 0.40){
+    var want = Math.min(12, Math.floor((p - 0.40) / 0.60 * 12) + 1);
+    if (cracks.length < want) buildCracks(want, true);
+    ctx.save();
+    ctx.lineCap = "round";
+    for (var ci = 0; ci < cracks.length; ci++){
+      var C = cracks[ci];
+      var px = CX + Math.cos(C.a) * R * 0.985;
+      var py = CY + Math.sin(C.a) * R * 0.985;
+      var dir = C.a + Math.PI;
+      ctx.beginPath(); ctx.moveTo(px, py);
+      for (var sg = 0; sg < 3; sg++){
+        var len2 = R * 0.155 * (0.65 + seedRand(C.sd + sg * 3.1) * 0.7);
+        dir += (seedRand(C.sd + sg * 7.7) - 0.5) * 0.7;
+        px += Math.cos(dir) * len2;
+        py += Math.sin(dir) * len2;
+        ctx.lineTo(px, py);
+      }
+      ctx.strokeStyle = hsla(46, 78, 90, 0.28 + p * 0.52);
+      ctx.lineWidth = 0.8 + p * 1.15;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  var hg = ctx.createRadialGradient(CX - R * 0.38, CY - R * 0.42, 0, CX - R * 0.38, CY - R * 0.42,
+    R * (0.62 + thin * 0.25));
+  hg.addColorStop(0, "rgba(255,255,255," + (0.09 + glow * 0.10 + thin * 0.05).toFixed(3) + ")");
+  hg.addColorStop(1, "rgba(255,255,255,0)");
+  ctx.save();
+  tracePath(); ctx.clip();
+  ctx.fillStyle = hg;
+  ctx.fillRect(CX - R * 1.3, CY - R * 1.3, R * 2.6, R * 2.6);
+  ctx.restore();
+}
+
+function drawSparks(){
+  if (!sparks.length) return;
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
+  for (var i = 0; i < sparks.length; i++){
+    var s = sparks[i];
+    if (s.life <= 0) continue;
+    var a = s.life * 0.85;
+    var g = ctx.createRadialGradient(s.x, s.y, 0, s.x, s.y, s.r * 5);
+    g.addColorStop(0, hsla(s.hue, s.sat, 82, a * 0.9));
+    g.addColorStop(0.35, hsla(s.hue, s.sat, 68, a * 0.35));
+    g.addColorStop(1, hsla(s.hue, s.sat, 60, 0));
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r * 5, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawShards(){
+  for (var i = 0; i < shards.length; i++){
+    var s = shards[i];
+    if (s.life <= 0) continue;
+    ctx.save();
+    ctx.translate(s.x, s.y);
+    ctx.rotate(s.rot);
+    ctx.fillStyle = hsla(200, 26, 62, s.life * 0.30);
+    ctx.beginPath();
+    ctx.ellipse(0, 0, s.w * 0.5, s.h * 0.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function updateParticles(dt){
+  var ts = dt / 16.67;
+  for (var i = 0; i < sparks.length; i++){
+    var s = sparks[i];
+    if (s.life <= 0) continue;
+    s.x += s.vx * ts; s.y += s.vy * ts;
+    s.vx *= Math.pow(0.988, ts); s.vy *= Math.pow(0.988, ts);
+    s.vy -= 0.006 * ts;
+    s.life -= s.decay * dt * CFG.fly;
+  }
+  for (var j = 0; j < shards.length; j++){
+    var d = shards[j];
+    if (d.life <= 0) continue;
+    d.x += d.vx * ts; d.y += d.vy * ts;
+    d.vy += 0.004 * ts; d.vx *= Math.pow(0.995, ts);
+    d.rot += d.vr * ts;
+    d.life -= d.decay * dt;
+  }
+  if (sparks.length && sparks.every(function(v){ return v.life <= 0; })) sparks = [];
+  if (shards.length && shards.every(function(v){ return v.life <= 0; })) shards = [];
+}
+
+function updateAudio(){
+  if (!AC) return;
+  var base = 55 + idx * 6;
+  if (state === "inhale"){
+    var p = Math.min(1, t / INHALE[idx]);
+    setDrone(lerp(STAGES[idx].g0, STAGES[idx].g1 + 0.03, p), base, 0.6 + p * 0.7);
+  }
+  else if (state === "hold") setDrone(STAGES[idx].g1 + 0.02, base, 1.1);
+  else if (state === "exhale"){
+    var q = Math.min(1, t / EXHALE_CUE);
+    setDrone(lerp(STAGES[idx].g1, STAGES[idx].g1 * 0.3, q), base, 0.7);
+  }
+  else if (state === "ready") setDrone(0.05 + idx * 0.03, 55, 0.5);
+  else if (state === "long"){
+    var u = Math.min(1, t / LONG_MS);
+    setDrone(0.05 * (1 - u), 48, 0.3);
+  }
+  else if (state === "settle") setDrone(0, 48, 0);
+}
+
+var last = 0;
+function loop(now){
+  if (!last) last = now;
+  var dt = Math.min(64, now - last);
+  last = now;
+  step(dt);
+  updateParticles(dt);
+  updateAudio();
+  drawScene();
+  requestAnimationFrame(loop);
+}
+
+var panel = document.getElementById("panel");
+var openTimer = null, closeTimer = null;
+
+document.addEventListener("pointerdown", function(e){
+  if (e.clientX > W - 56 && e.clientY < 56){
+    clearTimeout(closeTimer);
+    openTimer = setTimeout(function(){ panel.classList.add("show"); }, 550);
+  } else {
+    closeTimer = setTimeout(function(){ panel.classList.remove("show"); }, 2600);
+  }
+});
+document.addEventListener("pointerup", function(){ clearTimeout(openTimer); });
+
+function bindSlider(id, key, lab){
+  var s = document.getElementById(id);
+  var v = document.getElementById(lab);
+  function sync(){
+    CFG[key] = parseFloat(s.value);
+    v.textContent = parseFloat(s.value).toFixed(2) + "×";
+  }
+  s.addEventListener("input", sync);
+  sync();
+}
+bindSlider("s1", "speed", "v1");
+bindSlider("s2", "glow", "v2");
+bindSlider("s3", "boil", "v3");
+bindSlider("s4", "fly", "v4");
+
+setHint(HINT_READY[0], true);
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
